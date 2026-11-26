@@ -32,6 +32,73 @@ bool try_get_track_id(const char *path, pfc::string_base &out_track_id) {
 	return subsonic::extract_track_id_from_path(path, out_track_id);
 }
 
+// Keep only [a-z0-9] so the result is safe to use as a path extension.
+pfc::string8 sanitize_extension(const char *text) {
+	pfc::string8 out;
+	if (text == nullptr) {
+		return out;
+	}
+	for (const char *p = text; *p != '\0'; ++p) {
+		char c = *p;
+		if (c >= 'A' && c <= 'Z') {
+			c = static_cast<char>(c - 'A' + 'a');
+		}
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			out.add_byte(c);
+		}
+	}
+	return out;
+}
+
+// Map content types of formats whose decoders only match by extension.
+pfc::string8 extension_from_content_type(const char *content_type) {
+	if (content_type == nullptr) {
+		return {};
+	}
+	if (subsonic::starts_with_ascii_nocase(content_type, "audio/x-dsf") ||
+		subsonic::starts_with_ascii_nocase(content_type, "audio/dsf")) {
+		return "dsf";
+	}
+	if (subsonic::starts_with_ascii_nocase(content_type, "audio/x-dff") ||
+		subsonic::starts_with_ascii_nocase(content_type, "audio/dff")) {
+		return "dff";
+	}
+	return {};
+}
+
+// foobar2000 picks decoders by the path's file extension. subsonic://{id}
+// has none, so extension-only decoders (e.g. foo_input_sacd for .dsf/.dff)
+// never claim the stream. Build subsonic://{id}/track.{ext} from the
+// server-reported suffix (or the stream content type) for decoder lookup.
+// The stored playlist/library path stays subsonic://{id}.
+pfc::string8 make_decoder_path(const char *path, file::ptr file_hint) {
+	pfc::string8 track_id;
+	if (!try_get_track_id(path, track_id)) {
+		return path;
+	}
+
+	pfc::string8 extension;
+	subsonic::cached_track_metadata track;
+	if (subsonic::metadata::try_get_track_metadata(track_id, track)) {
+		extension = sanitize_extension(track.suffix);
+	}
+
+	if (extension.is_empty() && file_hint.is_valid()) {
+		pfc::string8 content_type;
+		if (file_hint->get_content_type(content_type)) {
+			extension = extension_from_content_type(content_type);
+		}
+	}
+
+	if (extension.is_empty()) {
+		return path;
+	}
+
+	pfc::string8 out = subsonic::make_subsonic_path(track_id);
+	out << "/track." << extension;
+	return out;
+}
+
 [[nodiscard]] t_filesize
 determine_total_size(const subsonic::http::response &response,
 					 abort_callback &abort) {
@@ -228,14 +295,16 @@ class subsonic_input : public input_stubs {
 
 		input_open_file_helper(m_file, p_path, p_reason, p_abort);
 
+		const pfc::string8 decoder_path = make_decoder_path(p_path, m_file);
+
 		switch (p_reason) {
 		case input_open_info_read:
-			input_entry::g_open_for_info_read(m_reader, m_file, p_path, p_abort,
-											  true);
+			input_entry::g_open_for_info_read(m_reader, m_file, decoder_path,
+											  p_abort, true);
 			break;
 		case input_open_decode:
-			input_entry::g_open_for_decoding(m_decoder, m_file, p_path, p_abort,
-											 true);
+			input_entry::g_open_for_decoding(m_decoder, m_file, decoder_path,
+											 p_abort, true);
 			m_reader = m_decoder;
 			break;
 		case input_open_info_write:

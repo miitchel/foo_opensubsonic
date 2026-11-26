@@ -1,0 +1,103 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      SDK_URL: https://www.foobar2000.org/downloads/SDK-2025-03-07.7z
+      # WTL 10.01 (build 10320); SourceForge blocks scripted downloads, NuGet doesn't.
+      WTL_URL: https://www.nuget.org/api/v2/package/wtl/10.0.10320
+      JSON_URL: https://github.com/nlohmann/json/releases/download/v3.12.0/include.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch dependencies into lib/
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lib = Join-Path $PWD 'lib'
+          $tmp = Join-Path $env:RUNNER_TEMP 'deps'
+          New-Item -ItemType Directory -Force $lib, $tmp | Out-Null
+
+          # foobar2000 SDK -> lib/foobar2000_sdk/{foobar2000,libPPUI,pfc}
+          Invoke-WebRequest $env:SDK_URL -OutFile "$tmp/sdk.7z"
+          7z x "$tmp/sdk.7z" "-o$lib/foobar2000_sdk" -y | Out-Null
+
+          # WTL -> lib/wtl/Include
+          Invoke-WebRequest $env:WTL_URL -OutFile "$tmp/wtl.zip"
+          Expand-Archive "$tmp/wtl.zip" "$tmp/wtl" -Force
+          New-Item -ItemType Directory -Force "$lib/wtl" | Out-Null
+          Copy-Item "$tmp/wtl/lib/native/include" "$lib/wtl/Include" -Recurse -Force
+
+          # nlohmann/json -> lib/nlohmann/json.hpp
+          Invoke-WebRequest $env:JSON_URL -OutFile "$tmp/json.zip"
+          Expand-Archive "$tmp/json.zip" "$tmp/json" -Force
+          Copy-Item "$tmp/json/include/nlohmann" "$lib/nlohmann" -Recurse -Force
+
+          foreach ($f in 'foobar2000_sdk/foobar2000/SDK/foobar2000_SDK.vcxproj',
+                         'foobar2000_sdk/libPPUI/libPPUI.vcxproj',
+                         'wtl/Include/atlapp.h',
+                         'nlohmann/json.hpp') {
+            if (-not (Test-Path "$lib/$f")) { throw "missing lib/$f" }
+          }
+
+      - name: Patch SDK projects (WTL include path)
+        shell: pwsh
+        run: |
+          # Same intent as upstream's SDK patch (issue #6): SDK helpers/libPPUI need WTL headers.
+          $ErrorActionPreference = 'Stop'
+          $wtl = (Resolve-Path 'lib/wtl/Include').Path
+          Get-ChildItem 'lib/foobar2000_sdk' -Recurse -Filter *.vcxproj | ForEach-Object {
+            $text = [IO.File]::ReadAllText($_.FullName)
+            $patched = $text -replace '</AdditionalIncludeDirectories>', ";$wtl</AdditionalIncludeDirectories>"
+            [IO.File]::WriteAllText($_.FullName, $patched)
+          }
+
+      - name: Locate MSBuild and pick toolset
+        id: vs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $inst = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -format json | ConvertFrom-Json | Select-Object -First 1
+          $major = [int]($inst.installationVersion.Split('.')[0])
+          # Upstream targets v145 (VS 2026); fall back to v143 on VS 2022 runners.
+          $toolset = if ($major -ge 18) { 'v145' } else { 'v143' }
+          $msbuild = Join-Path $inst.installationPath 'MSBuild\Current\Bin\MSBuild.exe'
+          Write-Host "Visual Studio $($inst.installationVersion) -> toolset $toolset"
+          "msbuild=$msbuild" >> $env:GITHUB_OUTPUT
+          "toolset=$toolset" >> $env:GITHUB_OUTPUT
+
+      - name: Build x86 and x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($platform in 'Win32', 'x64') {
+            & '${{ steps.vs.outputs.msbuild }}' src/foo_opensubsonic.vcxproj /m `
+              /p:Configuration=Release /p:Platform=$platform /p:UseOfAtl=Static `
+              /p:PlatformToolset=${{ steps.vs.outputs.toolset }} /t:build
+            if ($LASTEXITCODE -ne 0) { throw "build failed for $platform" }
+          }
+
+      - name: Package .fb2k-component
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'dist/stage'
+          New-Item -ItemType Directory -Force "$stage/x64" | Out-Null
+          Copy-Item 'src/Release/foo_opensubsonic.dll' "$stage/foo_opensubsonic.dll"
+          Copy-Item 'src/x64/Release/foo_opensubsonic.dll' "$stage/x64/foo_opensubsonic.dll"
+          Push-Location $stage
+          7z a -tzip -mx9 ../foo_opensubsonic.fb2k-component foo_opensubsonic.dll x64/foo_opensubsonic.dll | Out-Null
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foo_opensubsonic.fb2k-component
+          path: dist/foo_opensubsonic.fb2k-component

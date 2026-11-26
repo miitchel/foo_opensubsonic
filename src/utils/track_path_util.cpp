@@ -31,7 +31,9 @@ bool extract_track_id_from_path(const char *path,
 
 	const char *cursor = path + strlen(k_scheme);
 	const char *end = cursor;
-	while (*end != '\0' && *end != '?' && *end != '#') {
+	// Stop at '/' as well: the decoder-facing path is
+	// subsonic://{track_id}/track.{ext} (see vfs.cpp make_decoder_path).
+	while (*end != '\0' && *end != '?' && *end != '#' && *end != '/') {
 		++end;
 	}
 	if (cursor == end) {
